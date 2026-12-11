@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import threading
+import urllib.request
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib, Atk
+
+OS_LIST_URL = "https://downloads.raspberrypi.com/os_list_imagingutility_v4.json"
+
+
+class RaspiImagerWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="RaspiImager - İşletim Sistemi İmaj Yazdırma Aracı")
+        self.set_default_size(680, 620)
+        self.set_border_width(14)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        self.os_items = []
+        self.disk_items = []
+        self.local_image_path = ""
+        self.is_writing = False
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.add(scroll)
+
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        scroll.add(main_box)
+
+        header = Gtk.Label()
+        header.set_markup("<b>RaspiImager - Erişilebilir İmaj Yazdırma ve Yapılandırma Aracı</b>")
+        header.set_halign(Gtk.Align.START)
+        main_box.pack_start(header, False, False, 0)
+
+        source_frame = Gtk.Frame(label="1. İşletim Sistemi Kaynağı")
+        source_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        source_box.set_border_width(10)
+        source_frame.add(source_box)
+        main_box.pack_start(source_frame, False, False, 0)
+
+        self.radio_online = Gtk.RadioButton.new_with_label_from_widget(
+            None, "Resmi Raspberry Pi OS Kataloğundan Seç"
+        )
+        self.radio_online.connect("toggled", self.on_source_toggled)
+        source_box.pack_start(self.radio_online, False, False, 0)
+
+        online_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.os_combo = Gtk.ComboBoxText()
+        self.os_combo.get_accessible().set_name("Resmi İşletim Sistemi Listesi")
+        online_row.pack_start(self.os_combo, True, True, 0)
+
+        self.btn_fetch_os = Gtk.Button(label="Listeyi Yenile")
+        self.btn_fetch_os.connect("clicked", lambda _: self.fetch_os_list())
+        online_row.pack_start(self.btn_fetch_os, False, False, 0)
+        source_box.pack_start(online_row, False, False, 0)
+
+        self.radio_local = Gtk.RadioButton.new_with_label_from_widget(
+            self.radio_online, "Yerel İmaj Dosyası Seç (.img, .img.xz, .iso)"
+        )
+        self.radio_local.connect("toggled", self.on_source_toggled)
+        source_box.pack_start(self.radio_local, False, False, 0)
+
+        local_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.local_entry = Gtk.Entry()
+        self.local_entry.set_editable(False)
+        self.local_entry.set_placeholder_text("Henüz yerel imaj dosyası seçilmedi")
+        self.local_entry.get_accessible().set_name("Seçilen Yerel İmaj Dosyası Yolu")
+        local_row.pack_start(self.local_entry, True, True, 0)
+
+        self.btn_browse = Gtk.Button(label="Dosya Seç...")
+        self.btn_browse.set_sensitive(False)
+        self.btn_browse.connect("clicked", self.on_browse_clicked)
+        local_row.pack_start(self.btn_browse, False, False, 0)
+        source_box.pack_start(local_row, False, False, 0)
+
+        disk_frame = Gtk.Frame(label="2. Hedef Depolama Aygıtı (SD Kart / USB Disk)")
+        disk_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        disk_box.set_border_width(10)
+        disk_frame.add(disk_box)
+        main_box.pack_start(disk_frame, False, False, 0)
+
+        self.disk_combo = Gtk.ComboBoxText()
+        self.disk_combo.get_accessible().set_name("Hedef Depolama Aygıtı Seçimi")
+        disk_box.pack_start(self.disk_combo, True, True, 0)
+
+        self.btn_refresh_disks = Gtk.Button(label="Diskleri Yenile")
+        self.btn_refresh_disks.connect("clicked", lambda _: self.refresh_disks())
+        disk_box.pack_start(self.btn_refresh_disks, False, False, 0)
+
+        custom_frame = Gtk.Frame(label="3. İlk Açılış Özelleştirme Ayarları (İsteğe Bağlı)")
+        custom_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        custom_box.set_border_width(10)
+        custom_frame.add(custom_box)
+        main_box.pack_start(custom_frame, False, False, 0)
+
+        self.chk_custom = Gtk.CheckButton(label="İlk açılış yapılandırmasını uygula (Hostname, Kullanıcı, SSH, Wi-Fi)")
+        self.chk_custom.set_active(True)
+        self.chk_custom.connect("toggled", self.on_custom_toggled)
+        custom_box.pack_start(self.chk_custom, False, False, 0)
+
+        self.custom_grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        custom_box.pack_start(self.custom_grid, False, False, 0)
+
+        lbl_host = Gtk.Label(label="Sunucu Adı (Hostname):")
+        lbl_host.set_halign(Gtk.Align.START)
+        self.entry_host = Gtk.Entry()
+        self.entry_host.set_text("raspberrypi")
+        self.entry_host.get_accessible().set_name("Sunucu Adı Hostname")
+        self.custom_grid.attach(lbl_host, 0, 0, 1, 1)
+        self.custom_grid.attach(self.entry_host, 1, 0, 1, 1)
+
+        lbl_user = Gtk.Label(label="Kullanıcı Adı:")
+        lbl_user.set_halign(Gtk.Align.START)
+        self.entry_user = Gtk.Entry()
+        self.entry_user.set_text("pi")
+        self.entry_user.get_accessible().set_name("Kullanıcı Adı")
+        self.custom_grid.attach(lbl_user, 0, 1, 1, 1)
+        self.custom_grid.attach(self.entry_user, 1, 1, 1, 1)
+
+        lbl_pass = Gtk.Label(label="Kullanıcı Parolası:")
+        lbl_pass.set_halign(Gtk.Align.START)
+        self.entry_pass = Gtk.Entry()
+        self.entry_pass.set_visibility(False)
+        self.entry_pass.get_accessible().set_name("Kullanıcı Parolası")
+        self.custom_grid.attach(lbl_pass, 0, 2, 1, 1)
+        self.custom_grid.attach(self.entry_pass, 1, 2, 1, 1)
+
+        self.chk_ssh = Gtk.CheckButton(label="SSH Sunucusunu Etkinleştir")
+        self.chk_ssh.set_active(True)
+        self.custom_grid.attach(self.chk_ssh, 0, 3, 2, 1)
+
+        lbl_ssid = Gtk.Label(label="Wi-Fi Ağ Adı (SSID - İsteğe Bağlı):")
+        lbl_ssid.set_halign(Gtk.Align.START)
+        self.entry_ssid = Gtk.Entry()
+        self.entry_ssid.get_accessible().set_name("Wi-Fi Ağ Adı SSID")
+        self.custom_grid.attach(lbl_ssid, 0, 4, 1, 1)
+        self.custom_grid.attach(self.entry_ssid, 1, 4, 1, 1)
+
+        lbl_wpass = Gtk.Label(label="Wi-Fi Parolası:")
+        lbl_wpass.set_halign(Gtk.Align.START)
+        self.entry_wpass = Gtk.Entry()
+        self.entry_wpass.set_visibility(False)
+        self.entry_wpass.get_accessible().set_name("Wi-Fi Parolası")
+        self.custom_grid.attach(lbl_wpass, 0, 5, 1, 1)
+        self.custom_grid.attach(self.entry_wpass, 1, 5, 1, 1)
+
+        self.entry_host.set_hexpand(True)
+        self.entry_user.set_hexpand(True)
+        self.entry_pass.set_hexpand(True)
+        self.entry_ssid.set_hexpand(True)
+        self.entry_wpass.set_hexpand(True)
+
+        action_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        main_box.pack_start(action_box, False, False, 4)
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_show_text(True)
+        self.progress.set_text("Hazır")
+        action_box.pack_start(self.progress, False, False, 0)
+
+        self.status_label = Gtk.Label(label="Durum: İşlem için bekleniyor.")
+        self.status_label.set_halign(Gtk.Align.START)
+        self.status_label.set_line_wrap(True)
+        action_box.pack_start(self.status_label, False, False, 0)
+
+        self.btn_write = Gtk.Button(label="İmajı Hedef Diske Yazdır")
+        self.btn_write.get_style_context().add_class("suggested-action")
+        self.btn_write.connect("clicked", self.on_write_clicked)
+        action_box.pack_start(self.btn_write, False, False, 4)
+
+        self.refresh_disks()
+        self.fetch_os_list()
+
+    def set_status(self, text, fraction=None):
+        def _update():
+            self.status_label.set_text(f"Durum: {text}")
+            if fraction is not None:
+                self.progress.set_fraction(fraction)
+                self.progress.set_text(f"%{int(fraction * 100)} - {text}")
+            else:
+                self.progress.set_text(text)
+            return False
+
+        GLib.idle_add(_update)
+
+    def on_source_toggled(self, _widget):
+        online = self.radio_online.get_active()
+        self.os_combo.set_sensitive(online)
+        self.btn_fetch_os.set_sensitive(online)
+        self.btn_browse.set_sensitive(not online)
+
+    def on_custom_toggled(self, widget):
+        self.custom_grid.set_sensitive(widget.get_active())
+
+    def on_browse_clicked(self, _widget):
+        dialog = Gtk.FileChooserDialog(
+            title="İşletim Sistemi İmaj Dosyası Seçin",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OPEN, Gtk.ResponseType.OK,
+        )
+        flt = Gtk.FileFilter()
+        flt.set_name("Disk İmaj Dosyaları (*.img, *.xz, *.iso)")
+        flt.add_pattern("*.img")
+        flt.add_pattern("*.xz")
+        flt.add_pattern("*.iso")
+        dialog.add_filter(flt)
+
+        if dialog.run() == Gtk.ResponseType.OK:
+            self.local_image_path = dialog.get_filename()
+            self.local_entry.set_text(self.local_image_path)
+            self.set_status(f"Yerel dosya seçildi: {os.path.basename(self.local_image_path)}")
+        dialog.destroy()
+
+    def flatten_os_list(self, items, prefix=""):
+        result = []
+        for item in items:
+            name = item.get("name", "Bilinmeyen Sistem")
+            full_name = f"{prefix}{name}" if prefix else name
+            if "subitems" in item and isinstance(item["subitems"], list):
+                result.extend(self.flatten_os_list(item["subitems"], prefix=f"{name} / "))
+            elif "url" in item:
+                result.append({
+                    "name": full_name,
+                    "url": item["url"],
+                    "size": item.get("image_download_size", 0),
+                })
+        return result
+
+    def fetch_os_list(self):
+        self.set_status("Resmi Raspberry Pi OS kataloğu alınıyor...")
+        self.btn_fetch_os.set_sensitive(False)
+
+        def _worker():
+            try:
+                req = urllib.request.Request(OS_LIST_URL, headers={"User-Agent": "RaspiImager/1.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                items = self.flatten_os_list(data.get("os_list", []))
+
+                def _fill():
+                    self.os_items = items
+                    self.os_combo.remove_all()
+                    for idx, item in enumerate(self.os_items):
+                        mb = round(item["size"] / (1024 * 1024)) if item["size"] else 0
+                        label = f"{item['name']} ({mb} MB)" if mb else item["name"]
+                        self.os_combo.append(str(idx), label)
+                    if self.os_items:
+                        self.os_combo.set_active(0)
+                    self.btn_fetch_os.set_sensitive(True)
+                    self.set_status(f"{len(self.os_items)} adet resmi işletim sistemi listelendi.")
+                    return False
+
+                GLib.idle_add(_fill)
+            except Exception as exc:
+                GLib.idle_add(lambda: self.btn_fetch_os.set_sensitive(True))
+                self.set_status(f"Katalog alınamadı: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def refresh_disks(self):
+        self.disk_combo.remove_all()
+        self.disk_items = []
+        try:
+            root_src = subprocess.check_output(["findmnt", "-n", "-o", "SOURCE", "/"], text=True).strip()
+            out = subprocess.check_output(
+                ["lsblk", "-J", "-b", "-o", "NAME,SIZE,MODEL,TRAN,RM,TYPE"], text=True
+            )
+            data = json.loads(out)
+            for dev in data.get("blockdevices", []):
+                if dev.get("type") != "disk":
+                    continue
+                dev_path = f"/dev/{dev['name']}"
+                if root_src.startswith(dev_path):
+                    continue
+                size_gb = round(int(dev.get("size", 0)) / (1024 ** 3), 1)
+                model = (dev.get("model") or "Harici Depolama").strip()
+                tran = (dev.get("tran") or "").upper()
+                label = f"{dev_path} - {model} ({size_gb} GB) [{tran}]"
+                self.disk_items.append({"path": dev_path, "label": label})
+                self.disk_combo.append(dev_path, label)
+            if self.disk_items:
+                self.disk_combo.set_active(0)
+                self.set_status(f"{len(self.disk_items)} adet hedef disk bulundu.")
+            else:
+                self.set_status("Uygun çıkarılabilir disk bulunamadı. SD kartı veya USB diski takıp yenileyin.")
+        except Exception as exc:
+            self.set_status(f"Diskler okunamadı: {exc}")
+
+    def show_message(self, msg_type, title, text):
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            flags=0,
+            message_type=msg_type,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        dialog.format_secondary_text(text)
+        dialog.run()
+        dialog.destroy()
+
+    def on_write_clicked(self, _widget):
+        if self.is_writing:
+            return
+
+        disk_idx = self.disk_combo.get_active()
+        if disk_idx < 0 or disk_idx >= len(self.disk_items):
+            self.show_message(Gtk.MessageType.WARNING, "Hedef Disk Seçilmedi", "Lütfen yazdırma yapılacak SD kart veya USB diski seçin.")
+            return
+
+        target_disk = self.disk_items[disk_idx]["path"]
+        target_label = self.disk_items[disk_idx]["label"]
+
+        if self.radio_online.get_active():
+            os_idx = self.os_combo.get_active()
+            if os_idx < 0 or os_idx >= len(self.os_items):
+                self.show_message(Gtk.MessageType.WARNING, "İşletim Sistemi Seçilmedi", "Lütfen listeden bir işletim sistemi seçin.")
+                return
+            source_url = self.os_items[os_idx]["url"]
+            source_name = self.os_items[os_idx]["name"]
+            is_online = True
+        else:
+            if not self.local_image_path or not os.path.isfile(self.local_image_path):
+                self.show_message(Gtk.MessageType.WARNING, "Dosya Seçilmedi", "Lütfen geçerli bir imaj dosyası seçin.")
+                return
+            source_url = self.local_image_path
+            source_name = os.path.basename(self.local_image_path)
+            is_online = False
+
+        if self.chk_custom.get_active():
+            if not self.entry_user.get_text().strip() or not self.entry_pass.get_text():
+                self.show_message(Gtk.MessageType.WARNING, "Eksik Yapılandırma", "İlk açılış özelleştirmesi için kullanıcı adı ve parola alanlarını doldurun.")
+                return
+
+        confirm = Gtk.MessageDialog(
+            transient_for=self,
+            flags=0,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.YES_NO,
+            text="Disk Yazdırma Onayı",
+        )
+        confirm.format_secondary_text(
+            f"Seçilen İşletim Sistemi: {source_name}\n"
+            f"Hedef Disk: {target_label}\n\n"
+            "Hedef disk üzerindeki tüm veriler kalıcı olarak silinecektir. Devam etmek istiyor musunuz?"
+        )
+        response = confirm.run()
+        confirm.destroy()
+        if response != Gtk.ResponseType.YES:
+            return
+
+        self.is_writing = True
+        self.btn_write.set_sensitive(False)
+
+        custom_cfg = {
+            "enabled": self.chk_custom.get_active(),
+            "hostname": self.entry_host.get_text().strip(),
+            "username": self.entry_user.get_text().strip(),
+            "password": self.entry_pass.get_text(),
+            "ssh": "1" if self.chk_ssh.get_active() else "0",
+            "ssid": self.entry_ssid.get_text().strip(),
+            "wpass": self.entry_wpass.get_text(),
+        }
+
+        threading.Thread(
+            target=self.write_worker,
+            args=(is_online, source_url, target_disk, custom_cfg),
+            daemon=True,
+        ).start()
+
+    def write_worker(self, is_online, source_url, target_disk, custom_cfg):
+        cache_dir = os.path.expanduser("~/.cache/raspiimager")
+        os.makedirs(cache_dir, exist_ok=True)
+        image_file = source_url
+
+        try:
+            if is_online:
+                filename = os.path.basename(source_url.split("?")[0])
+                image_file = os.path.join(cache_dir, filename)
+                self.set_status(f"İmaj indiriliyor: {filename}", 0.05)
+
+                def _reporthook(count, block_size, total_size):
+                    if total_size > 0:
+                        frac = min(0.5, (count * block_size / total_size) * 0.5)
+                        self.set_status(f"İndiriliyor ({int(frac * 200)}%): {filename}", frac)
+
+                urllib.request.urlretrieve(source_url, image_file, reporthook=_reporthook)
+
+            self.set_status("İmaj diske yazdırılıyor, yönetici yetkisi bekleniyor...", 0.55)
+            script_path = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", "scripts", "write-image.sh")
+            )
+            if not os.path.exists(script_path):
+                script_path = "/usr/share/raspiimager/scripts/write-image.sh"
+
+            cmd = [
+                "pkexec",
+                script_path,
+                image_file,
+                target_disk,
+                "1" if custom_cfg["enabled"] else "0",
+                custom_cfg["hostname"],
+                custom_cfg["username"],
+                custom_cfg["password"],
+                custom_cfg["ssh"],
+                custom_cfg["ssid"],
+                custom_cfg["wpass"],
+            ]
+
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for line in proc.stdout:
+                clean = line.strip()
+                if clean:
+                    self.set_status(clean, 0.80)
+            proc.wait()
+
+            if proc.returncode == 0:
+                self.set_status("Yazdırma ve yapılandırma başarıyla tamamlandı!", 1.0)
+                GLib.idle_add(
+                    self.show_message,
+                    Gtk.MessageType.INFO,
+                    "İşlem Tamamlandı",
+                    "İşletim sistemi imajı hedef diske başarıyla yazdırıldı ve yapılandırıldı. Diski güvenle çıkarabilirsiniz.",
+                )
+            else:
+                self.set_status("Yazdırma işlemi başarısız oldu veya iptal edildi.", 0.0)
+                GLib.idle_add(
+                    self.show_message,
+                    Gtk.MessageType.ERROR,
+                    "Yazdırma Hatası",
+                    "İşlem sırasında bir hata oluştu veya yetki verilmedi.",
+                )
+        except Exception as exc:
+            self.set_status(f"Hata: {exc}", 0.0)
+            GLib.idle_add(self.show_message, Gtk.MessageType.ERROR, "Hata", str(exc))
+        finally:
+            self.is_writing = False
+            GLib.idle_add(self.btn_write.set_sensitive, True)
+
+
+def main():
+    win = RaspiImagerWindow()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
